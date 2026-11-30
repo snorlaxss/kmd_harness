@@ -1,4 +1,4 @@
-"""Latest completed perception frame for a single Harness run."""
+"""Latest completed perception frame for the perception process."""
 import threading
 import time
 
@@ -26,10 +26,10 @@ class LatestScene:
             if not scene["ok"]:
                 self.closed.wait(0.25)
 
-    def read(self, after=0):
+    def read(self, after=0, cancelled=None):
         deadline = time.monotonic() + max(10, self.max_age * 2)
         with self.condition:
-            while not self.stopped() and not self.closed.is_set():
+            while not self.stopped() and not self.closed.is_set() and not (cancelled and cancelled()):
                 now = time.monotonic()
                 if self.latest:
                     started, scene = self.latest

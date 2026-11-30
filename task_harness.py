@@ -95,6 +95,47 @@ class ResponsesTaskHarness:
         except URLError as error:
             raise RuntimeError(f"Harness model API connection failed: {error.reason}") from error
 
+    def select_vocabulary(self, instruction, jpeg):
+        """Ask the vision model for an inventory of the unannotated tabletop."""
+        self._check_stop()
+        tool = {"type": "function", "name": "set_sam_vocabulary",
+                "description": "Report visible movable tabletop objects grouped by SAM prompt.",
+                "parameters": {"type": "object", "properties": {"items": {"type": "array", "items": {
+                    "type": "object", "properties": {"prompt": {"type": "string"}, "count": {"type": "integer"}},
+                    "required": ["prompt", "count"], "additionalProperties": False}}},
+                    "required": ["items"], "additionalProperties": False}, "strict": True}
+        response = self._request({
+            "model": self.model, "instructions": (
+                "Inspect the raw front camera image before planning. Identify and count visible movable "
+                "objects on the source tabletop. Include task-relevant containers. Ignore the robot, "
+                "furniture and background. Use one short English visual noun phrase per category. "
+                "Use a supplied calibrated category exactly if it accurately describes the object. "
+                "For other objects give their actual category. Do not force an object into a known class. "
+                "Return an empty list if none are visible. The count is a visual estimate."),
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": json.dumps({"task": instruction,
+                 "calibrated_categories": [name.replace("_", " ") for name in self.objects]}, ensure_ascii=False)},
+                {"type": "input_image", "image_url": "data:image/jpeg;base64," + b64encode(jpeg).decode("ascii")}]}],
+            "tools": [tool], "tool_choice": {"type": "function", "name": tool["name"]},
+            "parallel_tool_calls": False, "max_output_tokens": 1200})
+        self._check_stop()
+        calls = [item for item in response.get("output", []) if item.get("type") == "function_call"]
+        if response.get("status") == "incomplete" or len(calls) != 1 or calls[0].get("name") != tool["name"]:
+            raise ValueError("Qwen did not return a complete tabletop inventory")
+        args = calls[0]["arguments"]
+        items = (json.loads(args) if isinstance(args, str) else args)["items"]
+        if not isinstance(items, list) or len(items) > 32:
+            raise ValueError("Invalid SAM vocabulary")
+        counts = {}
+        for item in items:
+            prompt = " ".join(item["prompt"].lower().replace("_", " ").split())
+            count = item["count"]
+            if (not re.fullmatch(r"[a-z0-9][a-z0-9 -]{0,63}", prompt)
+                    or prompt in counts or type(count) is not int or not 1 <= count <= 100):
+                raise ValueError("Invalid SAM prompt or instance count")
+            counts[prompt] = count
+        return counts
+
     def run(self, instruction):
         started = time.monotonic()
         history = [{"role": "user", "content": str(instruction).strip()}]

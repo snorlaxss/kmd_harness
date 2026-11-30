@@ -7,6 +7,7 @@ import importlib.machinery
 import types
 import cv2
 import numpy as np
+from work_area_prefilter import outside_masks
 import torch
 from pathlib import Path
 from PIL import Image
@@ -1583,7 +1584,7 @@ class ROS2ImageSubscriber(Node):
             labels = list(cache.get("labels") or [])
         return {_make_object_child_frame_id(label, i + 1) for i, label in enumerate(labels)}
 
-    def publish_poses_as_tf(self, poses, labels, frame_id="camera_rgb_link"):
+    def publish_poses_as_tf(self, poses, labels, frame_id="camera_rgb_link", stamp=None):
         """Publish poses as TF transforms and cache them for Marvin TF keepalive."""
         poses_arr = np.asarray(poses, dtype=np.float32)
         labels_list = list(labels or [])
@@ -1596,6 +1597,7 @@ class ROS2ImageSubscriber(Node):
                 "poses": poses_arr.copy(),
                 "labels": labels_list,
                 "frame_id": frame_id,
+                "live_observation": stamp is not None,
                 "updated_at": time.time(),
             }
 
@@ -1603,19 +1605,19 @@ class ROS2ImageSubscriber(Node):
             poses_arr,
             labels_list,
             frame_id,
-            self.get_clock().now().to_msg(),
+            stamp if stamp is not None else self.get_clock().now().to_msg(),
         )
         self.tf_pub.publish(tf_msg)
         self.get_logger().info(
             f"Published {len(tf_msg.transforms)} TF transforms; "
-            f"keepalive_hz={self.object_tf_keepalive_hz:.2f}"
+            f"observed={stamp is not None}"
         )
 
     def republish_latest_object_tfs(self):
         """Republish latest FlowPose object TFs with fresh stamps for robotaction lookup."""
         with self.object_tf_lock:
             cache = self.latest_object_tf_cache
-            if cache is None:
+            if cache is None or cache.get("live_observation"):
                 return
             poses = cache["poses"].copy()
             labels = list(cache["labels"])
@@ -1630,12 +1632,12 @@ class ROS2ImageSubscriber(Node):
         if tf_msg.transforms:
             self.tf_pub.publish(tf_msg)
 
-    def lookup_transform(self, target_frame, source_frame, timeout=0.2):
+    def lookup_transform(self, target_frame, source_frame, timeout=0.2, stamp=None):
         """Lookup transform between frames"""
         try:
             ts = self.tf_buffer.lookup_transform(
                 target_frame, source_frame,
-                rclpy.time.Time(),
+                rclpy.time.Time.from_msg(stamp) if stamp is not None else rclpy.time.Time(),
                 timeout=Duration(seconds=timeout)
             )
             return ts
@@ -3001,6 +3003,7 @@ class Sam3SemanticSegmenter:
         print(f"Loading SAM 3.1 multiplex detector from {self.checkpoint_path} on {self.device}...")
         t0 = time.time()
         self.model = _build_sam31_detector(self.checkpoint_path, self.device)
+        self.text_features = {}
         self.processor = Sam3Processor(
             self.model,
             device=self.device,
@@ -3015,6 +3018,15 @@ class Sam3SemanticSegmenter:
             f"containment_min_area_ratio={self.containment_min_area_ratio}"
         )
 
+    def _ground_prompt(self, state, prompt):
+        # SAM's text encoder only consumes the caption; grounding still uses this frame.
+        if prompt not in self.text_features:
+            self.text_features[prompt] = self.model.backbone.forward_text([prompt], device=self.device)
+        state["backbone_out"].update(self.text_features[prompt])
+        if "geometric_prompt" not in state:
+            state["geometric_prompt"] = self.model._get_dummy_prompt()
+        return self.processor._forward_grounding(state)
+
     @torch.inference_mode()
     def segment(self, color_image_bgr, prompts, suppress_contained_masks=None):
         with torch.autocast(device_type=self.device, dtype=torch.bfloat16):
@@ -3022,6 +3034,8 @@ class Sam3SemanticSegmenter:
 
     def _segment_frame(self, color_image_bgr, prompts, suppress_contained_masks):
         prompts = _parse_semantic_prompts(prompts)
+        for unused in self.text_features.keys() - set(prompts):
+            del self.text_features[unused]
         if not prompts:
             return [], [], [], []
 
@@ -3037,7 +3051,7 @@ class Sam3SemanticSegmenter:
 
         for prompt in prompts:
             p0 = time.time()
-            output = self.processor.set_text_prompt(state=inference_state, prompt=prompt)
+            output = self._ground_prompt(inference_state, prompt)
             prompt_timings.append({"prompt": prompt, "elapsed_sec": round(time.time() - p0, 4)})
 
             current_masks = output.get("masks")
@@ -3202,6 +3216,17 @@ def _load_work_area():
         return None
 
 
+def _frame_workspace(base_frame, camera_frame, stamp):
+    area = _load_work_area()
+    base_to_camera = None
+    if area is not None and _ros2_node is not None and transform_to_matrix is not None:
+        ts = _ros2_node.lookup_transform(base_frame, camera_frame, timeout=0.5, stamp=stamp)
+        if ts is not None:
+            base_to_camera = transform_to_matrix(ts.transform)
+
+    return area, base_to_camera
+
+
 def _filter_flowpose_by_work_area(
     pose_all,
     length_all,
@@ -3209,12 +3234,14 @@ def _filter_flowpose_by_work_area(
     objects=None,
     camera_frame="camera_rgb_link",
     base_frame="base_link",
+    stamp=None,
+    workspace=None,
 ):
     poses = np.asarray(pose_all, dtype=np.float32) if pose_all is not None else np.empty((0, 4, 4), dtype=np.float32)
     lengths = np.asarray(length_all, dtype=np.float32) if length_all is not None else np.empty((0,), dtype=np.float32)
     labels = list(labels or [])
     objects = list(objects or [])
-    area = _load_work_area()
+    area, base_to_camera = workspace if workspace is not None else _frame_workspace(base_frame, camera_frame, stamp)
     count = min(len(poses), len(lengths), len(labels))
 
     if count == 0:
@@ -3228,12 +3255,6 @@ def _filter_flowpose_by_work_area(
             "out_of_area_count": 0,
             "area_check_available": area is not None,
         }
-
-    base_to_camera = None
-    if area is not None and _ros2_node is not None and transform_to_matrix is not None:
-        ts = _ros2_node.lookup_transform(base_frame, camera_frame, timeout=0.5)
-        if ts is not None:
-            base_to_camera = transform_to_matrix(ts.transform)
 
     keep_indices = []
     statuses = []
@@ -3464,6 +3485,7 @@ def auto_reuse_points_with_check(state_dict, iou_min_th=0.4, iou_mean_th=0.6):
 
 def create_gradio_interface():
     """创建Gradio界面"""
+    from harness_scene import LatestScene
 
     # 全局状态
     state_dict = {
@@ -3497,7 +3519,6 @@ def create_gradio_interface():
         "use_lingbot_depth": False,   # 新增：是否启用 lingbot 深度优化
         "trackers": [],
         "tracking_enabled": False,
-        "perception_lock": threading.RLock(),
         "ui_lock": threading.Lock(),
         "latest_perception_image": None,
         "harness_generation": 0,
@@ -3708,20 +3729,19 @@ def create_gradio_interface():
         try:
             init_msg = ensure_models_ready()
         except Exception as e:
-            return None, f"❌ 模型自动初始化失败: {e}"
+            return {"ok": False, "error": f"❌ 模型自动初始化失败: {e}"}
 
         prompts = _parse_semantic_prompts(prompts_text)
         if not prompts:
-            return None, f"{init_msg}\n❌ 请输入至少一个语义目标，例如: basket, control"
+            return {"ok": False, "error": f"{init_msg}\n❌ 请输入至少一个语义目标，例如: basket, control"}
         suppress_contained_masks = state_dict["suppress_contained_masks"] if suppress_contained_masks is None else bool(suppress_contained_masks)
 
         try:
             color_image, depth_image, depth_scale = capture_realsense_frame()
         except Exception as e:
-            return None, f"{init_msg}\n❌ front相机RealSense捕获失败: {e}"
+            return {"ok": False, "error": f"{init_msg}\n❌ front相机RealSense捕获失败: {e}"}
 
-        if _ros2_node is not None:
-            _ros2_node.clear_object_tf_cache()
+        stamp = _ros2_node.get_clock().now().to_msg()
 
         state_dict["color_image"] = color_image
         state_dict["depth_image"] = depth_image
@@ -3744,8 +3764,7 @@ def create_gradio_interface():
                 suppress_contained_masks=suppress_contained_masks,
             )
         except Exception as e:
-            rgb_image = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
-            return rgb_image, f"{init_msg}\n✅ 已捕获front相机RealSense图像\n❌ SAM3分割失败: {e}"
+            return {"ok": False, "error": f"SAM3分割失败: {e}"}
 
         state_dict["masks"] = masks if masks else None
         state_dict["labels"] = labels if labels else None
@@ -3764,33 +3783,39 @@ def create_gradio_interface():
             timing_text = ", ".join(
                 f"{item['prompt']}={item['elapsed_sec']:.3f}s" for item in prompt_timings
             )
-            return (
-                rgb_image,
-                f"{init_msg}\n"
-                f"✅ 已捕获front相机RealSense图像 (depth_scale={depth_scale:.6f})\n"
-                f"⚠️ SAM3未检测到目标: {', '.join(prompts)}\n"
-                f"耗时: {timing_text}"
-            )
+            return {"ok": True, "image": rgb_image, "status": f"工作区观测未检出目标。{timing_text}",
+                    "empty": True, "area": {}, "stamp": stamp, "mask_count": 0}
 
-        mask_vis = visualize_sam_results(color_image, masks, labels, draw_labels=True)
+        prefilter_start = time.perf_counter()
+        workspace = _frame_workspace("base_link", "camera_rgb_link", stamp)
+        estimator = state_dict["flowpose_estimator"]
+        skipped = set()
+        if _env_bool("FLOWPOSE_WORK_AREA_PREFILTER", True):
+            skipped = outside_masks(masks, depth_image, depth_scale or 0, estimator,
+                                    workspace[1], workspace[0], 0.05)
+        kept = [i for i in range(len(masks)) if i not in skipped]
+        pose_labels = [labels[i] for i in kept]
         combined_mask, obj_ids = create_combined_mask(masks)
-        if combined_mask is None or not obj_ids:
-            vis_rgb = cv2.cvtColor(mask_vis, cv2.COLOR_BGR2RGB)
-            return vis_rgb, f"{init_msg}\n⚠️ 当前mask为空，无法运行FlowPose"
+        if skipped:
+            # Preserve pixel ownership where original SAM masks overlap.
+            lut = np.zeros(256, dtype=np.uint8)
+            lut[[i + 1 for i in kept]] = np.arange(1, len(kept) + 1)
+            combined_mask = lut[combined_mask]
+            obj_ids = [[i, i] for i in range(1, len(kept) + 1)]
+        prefilter_ms = (time.perf_counter() - prefilter_start) * 1000
 
         try:
-            flowpose_result = state_dict["flowpose_estimator"].infer(
+            flowpose_result = estimator.infer(
                 rgb=color_image,
                 depth=depth_image,
                 combined_mask=combined_mask,
                 obj_ids=obj_ids,
-                class_names=list(labels),
-                instance_names=list(labels),
+                class_names=pose_labels,
+                instance_names=pose_labels,
                 depth_scale=depth_scale or 0.001,
             )
         except Exception as e:
-            vis_rgb = cv2.cvtColor(mask_vis, cv2.COLOR_BGR2RGB)
-            return vis_rgb, f"{init_msg}\n✅ SAM3完成: detections={len(detections)}\n❌ FlowPose姿态估计失败: {e}"
+            return {"ok": False, "error": f"FlowPose姿态估计失败: {e}"}
 
         all_pose = flowpose_result.get("pose_all")
         all_length = flowpose_result.get("length_all")
@@ -3798,9 +3823,29 @@ def create_gradio_interface():
         area_result = _filter_flowpose_by_work_area(
             all_pose,
             all_length,
-            labels,
+            pose_labels,
             all_objects,
+            workspace=workspace,
         )
+        print(f"[WorkArea] SAM={len(masks)} skipped={len(skipped)} FlowPose={len(kept)} "
+              f"prepare_ms={prefilter_ms:.1f} flow_ms={1000 * flowpose_result['elapsed_sec']:.1f}")
+        if len(area_result["statuses"]) != len(kept):
+            return {"ok": False, "error": "FlowPose returned an incomplete set of candidate poses"}
+        if skipped:
+            precise = iter(area_result["statuses"])
+            precise_bases = iter(area_result["base_poses"])
+            # Reassemble SAM order for the overlay and Harness inventory.
+            rows, bases = [], []
+            for i, label in enumerate(labels):
+                if i in skipped:
+                    row, base = {"label": label, "in_area": False, "status": "out of area",
+                                 "base_xyz": None, "source": "depth_prefilter"}, None
+                else:
+                    row, base = next(precise), next(precise_bases, None)
+                rows.append(row)
+                bases.append(base)
+            area_result.update(statuses=rows, base_poses=bases,
+                               out_of_area_count=area_result["out_of_area_count"] + len(skipped))
         pose_all = area_result["pose_all"]
         length_all = area_result["length_all"]
         filtered_labels = area_result["labels"]
@@ -3819,7 +3864,7 @@ def create_gradio_interface():
         if pose_all is not None and _ros2_node is not None:
             _ros2_node.publish_poses_as_tf(
                 np.asarray(pose_all, dtype=np.float32),
-                filtered_labels,
+                filtered_labels, stamp=stamp,
             )
 
         vis = visualize_mask_pose_results(
@@ -3835,8 +3880,7 @@ def create_gradio_interface():
         timing_text = ", ".join(
             f"{item['prompt']}={item['elapsed_sec']:.3f}s" for item in prompt_timings
         )
-        return (
-            vis_rgb,
+        status = (
             f"{init_msg}\n"
             f"✅ 已捕获front相机RealSense图像 (depth_scale={depth_scale:.6f})\n"
             f"✅ SAM3完成: prompts={len(prompts)}, detections={len(detections)}, labels={', '.join(labels)}\n"
@@ -3845,60 +3889,52 @@ def create_gradio_interface():
             f"✅ FlowPose完成: objects={len(objects)}, "
             f"out_of_area={area_result['out_of_area_count']}, "
             f"elapsed={flowpose_result.get('elapsed_sec', 0.0)}s\n"
-            f"📡 已发布并保活目标TF到 /tf\n"
+            f"📡 本帧工作区目标TF: {len(filtered_labels)}\n"
             f"SAM3耗时: {timing_text}"
         )
 
-    def capture_segment_pose(prompts_text, suppress_contained_masks):
-        with state_dict["perception_lock"]:
-            state_dict["suppress_contained_masks"] = bool(suppress_contained_masks)
-            return _capture_segment_pose_impl(prompts_text, suppress_contained_masks)
+        return {"ok": True, "image": vis_rgb, "status": status, "empty": False,
+                "area": area_result, "stamp": stamp, "mask_count": len(detections)}
 
-    def capture_segment_pose_default(suppress_contained_masks):
-        image, _status = capture_segment_pose(DEFAULT_SAM3_PROMPTS, suppress_contained_masks)
+    live_prompts = DEFAULT_SAM3_PROMPTS
+    rate_since = time.monotonic()
+    valid_frames = 0
+
+    def capture_live_frame():
+        nonlocal rate_since, valid_frames
+        try:
+            frame = _capture_segment_pose_impl(live_prompts, state_dict["suppress_contained_masks"])
+        except Exception as error:
+            frame = {"ok": False, "error": str(error)}
+        if not frame.get("area", {}).get("pose_all") and _ros2_node is not None:
+            _ros2_node.clear_object_tf_cache()
         with state_dict["ui_lock"]:
-            state_dict["latest_perception_image"] = image
-        return image
+            state_dict["latest_perception_image"] = frame.get("image")
+        if not frame["ok"]:
+            print(f"[Perception] {frame['error']}", flush=True)
+        valid_frames += int(frame["ok"])
+        now = time.monotonic()
+        if now - rate_since >= 5:
+            print(f"[Perception] completed={valid_frames / (now - rate_since):.2f} Hz", flush=True)
+            rate_since, valid_frames = now, 0
+        return frame
+
+    stream = LatestScene(capture_live_frame, lambda: not rclpy.ok(),
+                         float(auto_app_cfg.get("harness", {}).get("max_observation_age_s", 5.0)))
+
+    def update_mask_filter(suppress_contained_masks):
+        state_dict["suppress_contained_masks"] = bool(suppress_contained_masks)
 
     def latest_perception_image():
         with state_dict["ui_lock"]:
             image = state_dict.get("latest_perception_image")
-        if image is None:
-            return gr.update()
         return image
 
-    def _fresh_tf_prompts_text(target=None):
-        configured = os.getenv("FRESH_TF_PROMPTS", "").strip()
-        if configured:
-            return configured
-
-        mode = os.getenv("FRESH_TF_PROMPT_MODE", "default").strip().lower()
-        if mode == "target" and target:
-            values = target if isinstance(target, (list, tuple, set)) else [target]
-            prompts = []
-            for value in values:
-                text = str(value or "").strip().lower()
-                text = re.sub(r"_\d+$", "", text)
-                text = text.replace("_", " ")
-                if text and text not in prompts:
-                    prompts.append(text)
-            if prompts:
-                return ", ".join(prompts)
-
-        return DEFAULT_SAM3_PROMPTS
-
     def fresh_tf_capture(reason="", target=None):
-        prompts_text = _fresh_tf_prompts_text(target)
-        suppress_contained = _env_bool(
-            "FRESH_TF_SUPPRESS_CONTAINED_MASKS",
-            state_dict["suppress_contained_masks"],
-        )
-        with state_dict["perception_lock"]:
-            _, status = _capture_segment_pose_impl(prompts_text, suppress_contained)
-        status_text = str(status or "")
-        ok = "✅ FlowPose完成" in status_text and "📡 已发布" in status_text
-        compact_status = " | ".join(line.strip() for line in status_text.splitlines() if line.strip())
-        return ok, compact_status
+        frame = stream.read()
+        if not frame["ok"]:
+            return False, frame["error"]
+        return bool(frame["area"].get("pose_all")), frame["status"]
 
     set_fresh_tf_callback(fresh_tf_capture)
 
@@ -3909,9 +3945,8 @@ def create_gradio_interface():
         if node is None or generation != state_dict["harness_generation"]:
             print("[Harness] action node is not running")
             return
-        stream = None
+        nonlocal live_prompts
         try:
-            from harness_scene import LatestScene
             from task_harness import ResponsesTaskHarness
 
             object_actions = {
@@ -3929,7 +3964,7 @@ def create_gradio_interface():
             }
             if not object_actions:
                 raise RuntimeError("No calibrated object actions are configured in tool.yaml")
-            prompts = ", ".join(name.replace("_", " ") for name in object_actions)
+            calibrated_prompts = [name.replace("_", " ") for name in object_actions]
             auto_cfg = _load_auto_app_config()
             harness_cfg = auto_cfg.get("harness", {}) if isinstance(auto_cfg, dict) else {}
             if not isinstance(harness_cfg, dict):
@@ -3941,23 +3976,25 @@ def create_gradio_interface():
 
             after_action = 0.0
 
-            def capture_scene():
-                if generation != state_dict["harness_generation"] or _task_loop_stop_event.is_set():
-                    return {"ok": False, "error": "Harness run was stopped"}
-                with state_dict["perception_lock"]:
-                    stamp = node.get_clock().now().to_msg()
-                    image, status = _capture_segment_pose_impl(
-                        prompts, state_dict["suppress_contained_masks"],
-                    )
-                    area = (state_dict.get("data_results") or {}).get("work_area", {})
-                    statuses = area.get("statuses", [])
-                    masks_count = len(state_dict.get("sam3_detections") or [])
-                status = str(status or "")
-                with state_dict["ui_lock"]:
-                    state_dict["latest_perception_image"] = image
-                empty_scene = "⚠️ SAM3未检测到目标:" in status
-                if "✅ FlowPose完成" not in status and not empty_scene:
-                    return {"ok": False, "error": status or "SAM3/FlowPose did not produce a fresh scene"}
+            def read_scene():
+                nonlocal after_action, live_prompts
+                frame = stream.read(after_action, cancelled=stopped)
+                if not frame["ok"]:
+                    return frame
+                if (planner.clear_table and live_prompts != clearance_prompts
+                        and not any(row["in_area"] for row in frame["area"].get("statuses", []))):
+                    # Check all calibrated categories before accepting a narrow vocabulary's empty result.
+                    live_prompts = clearance_prompts
+                    after_action = time.monotonic()
+                    frame = stream.read(after_action, cancelled=stopped)
+                    if not frame["ok"]:
+                        return frame
+                area = frame["area"]
+                statuses = area.get("statuses", [])
+                masks_count = frame["mask_count"]
+                empty_scene = frame["empty"]
+                stamp = frame["stamp"]
+                image, status = frame["image"], frame["status"]
 
                 objects = []
                 transforms = {}
@@ -3967,9 +4004,7 @@ def create_gradio_interface():
                         continue
                     index += 1
                     label = row["label"]
-                    name = template_by_normalized_name.get(normalize_obj_name(label))
-                    if name is None:
-                        continue
+                    name = template_by_normalized_name.get(normalize_obj_name(label), label)
                     instance = _make_object_child_frame_id(label, index)
                     # Freeze the same base->camera->object transform used by the
                     # workspace filter, before per-frame TF names can be reused.
@@ -3979,18 +4014,19 @@ def create_gradio_interface():
                     transforms[instance] = tf
                     q = tf.transform.rotation
                     objects.append({"instance_id": instance, "name": name,
-                                    "available_actions": object_actions[name],
+                                    "available_actions": object_actions.get(name, []),
                                     "pose": {"position_m": row["base_xyz"], "frame": node.base_frame,
                                              "quaternion_xyzw": [q.x, q.y, q.z, q.w]}})
                 complete = empty_scene or (bool(statuses) and len(statuses) == masks_count
                     and all(row["status"] in ("in area", "out of area") for row in statuses)
-                    and len(objects) == sum(row["in_area"] for row in statuses))
+                    and len(objects) == sum(row["in_area"] for row in statuses)
+                    and all(obj["available_actions"] for obj in objects))
                 return {"ok": True, "image": image, "status": status, "objects": objects,
                         "transforms": transforms, "inventory_complete": complete}
 
             def observe_scene():
                 reported.clear()
-                scene = stream.read(after_action)
+                scene = read_scene()
                 if not scene["ok"]:
                     return scene
                 image = scene["image"]
@@ -4005,8 +4041,9 @@ def create_gradio_interface():
                 except Exception as error:
                     siglip["error"] = str(error)
                 observation = {"ok": True, "status": scene["status"], "objects": objects, "siglip": siglip, "inventory_complete": scene["inventory_complete"]}
+                observation["initial_visual_estimate"] = visual_inventory
                 if image is not None:
-                    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 60])
                     if ok:
                         observation["_image_data"] = {"data": encoded.tobytes(), "mime_type": "image/jpeg"}
                 return observation
@@ -4024,7 +4061,7 @@ def create_gradio_interface():
                 old_xyz = reported.get(instance_id)
                 if old_xyz is None or node._instance_base_name(instance_id) != normalize_obj_name(object):
                     return {"ok": False, "error": "Target missing from the reported work-area observation", "execution_status": "not_started"}
-                scene = stream.read(after_action)
+                scene = read_scene()
                 if not scene["ok"]:
                     return dict(scene, execution_status="not_started")
                 matches = [o for o in scene["objects"] if o["name"] == object
@@ -4051,8 +4088,19 @@ def create_gradio_interface():
                 timeout_s=harness_cfg.get("timeout_s", 120),
                 max_run_s=harness_cfg.get("max_run_s", 900),
             )
-            stream = LatestScene(capture_scene, stopped, float(harness_cfg.get("max_observation_age_s", 5.0)))
-            stream.thread.start()
+            # Acquire unannotated BGR directly so vocabulary selection never depends on SAM detections.
+            raw_image, _, _ = capture_realsense_frame()
+            encoded_ok, jpeg = cv2.imencode(".jpg", raw_image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not encoded_ok:
+                raise RuntimeError("Could not encode the front camera frame for Qwen")
+            started = time.monotonic()
+            visual_inventory = planner.select_vocabulary(instruction, jpeg.tobytes())
+            clearance_prompts = list(dict.fromkeys([*visual_inventory, *calibrated_prompts]))
+            live_prompts = list(visual_inventory) or clearance_prompts
+            after_action = time.monotonic()
+            print(f"[Harness] Qwen initial count={sum(visual_inventory.values())} "
+                  f"inventory={visual_inventory} SAM prompts={live_prompts} "
+                  f"elapsed={after_action-started:.2f}s", flush=True)
             result = planner.run(instruction)
             print(f"[Harness] completed: {result}")
         except Exception as error:
@@ -4067,8 +4115,8 @@ def create_gradio_interface():
                 except Exception as error:
                     print(f"[Harness] home command failed: {error}")
         finally:
-            if stream is not None and stream.thread.ident is not None:
-                stream.close()
+            if generation == state_dict["harness_generation"]:
+                live_prompts = DEFAULT_SAM3_PROMPTS
             print("[Harness] worker finished")
 
     def start_task_harness(instruction, model):
@@ -4087,7 +4135,6 @@ def create_gradio_interface():
                 raise ValueError("请先输入自然语言任务")
             if not model:
                 raise ValueError("请填写 Harness 使用的模型名称，或设置 HARNESS_MODEL")
-            ensure_models_ready()
             node, msg = start_task_loop_node(
                 object_yaml_path=DEFAULT_MARVIN_OBJECT_YAML,
                 task_yaml_path=DEFAULT_MARVIN_TASK_YAML,
@@ -4113,6 +4160,8 @@ def create_gradio_interface():
 
     def stop_marvin_actions():
         """停止 task loop，不额外发布home。"""
+        nonlocal live_prompts
+        live_prompts = DEFAULT_SAM3_PROMPTS
         state_dict["harness_generation"] += 1
         stop_task_loop(publish_home=False)
         stopped = stop_marvin_action_node(publish_home=False, destroy=True)
@@ -4200,7 +4249,7 @@ def create_gradio_interface():
         return _run_marvin_tmux_command("restart", "task_manager", timeout=8.0)
 
     try:
-        initial_model_status = init_models()
+        init_models()
     except Exception as e:
         initial_model_status = f"❌ 自动初始化模型失败: {e}"
         print(initial_model_status)
@@ -4221,7 +4270,7 @@ def create_gradio_interface():
                     label="过滤被大mask覆盖的小目标",
                     value=state_dict["suppress_contained_masks"],
                 )
-                perception_btn = gr.Button("📷 捕获并运行SAM3+FlowPose", variant="primary", size="lg")
+
             with gr.Column(scale=2):
                 perception_output = gr.Image(
                     label="SAM3 Mask + FlowPose Pose结果",
@@ -4268,11 +4317,7 @@ def create_gradio_interface():
             stop_btn = gr.Button("🛑 停止Marvin", variant="stop", size="lg")
 
         # ==================== 事件绑定 ====================
-        perception_btn.click(
-            fn=capture_segment_pose_default,
-            inputs=[suppress_contained_input],
-            outputs=[perception_output],
-        )
+        suppress_contained_input.change(fn=update_mask_filter, inputs=[suppress_contained_input], outputs=[])
         perception_image_timer.tick(
             fn=latest_perception_image,
             inputs=[],
@@ -4291,7 +4336,7 @@ def create_gradio_interface():
         home_btn.click(fn=marvin_home_both, outputs=[action_log, current_task_display])
         stop_btn.click(fn=stop_marvin_actions, outputs=[action_log, current_task_display])
 
-    return demo
+    return demo, stream
 
 
 def main():
@@ -4300,8 +4345,12 @@ def main():
         init_ros2()
         print("ROS2 initialized. RealSense capture uses pyrealsense2 directly.")
 
-        demo = create_gradio_interface()
-        demo.launch()
+        demo, stream = create_gradio_interface()
+        stream.thread.start()
+        try:
+            demo.launch()
+        finally:
+            stream.close()
     finally:
         shutdown_ros2()
 
