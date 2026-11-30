@@ -1,4 +1,5 @@
 sam3:
+  multiplex_checkpoint_path: ../adct/sam3/sam3.1_multiplex.pt
   checkpoint_path: Sam3Docker/model/sam3.pt
   score_threshold: 0.2
   dedup_iou_threshold: 0.55
@@ -6,7 +7,7 @@ sam3:
   containment_threshold: 0.85
   bbox_containment_threshold: 0.85
   containment_min_area_ratio: 1.2
-  prompts: control, grey screwdriver handle, yellow screwdriver handle, saw, knife, tissue, graver, black screwdriver handle, red screwdriver handle, test tube, pen, toy
+  prompts: control, grey screwdriver handle, yellow screwdriver handle, saw, knife, tissue, graver, black screwdriver handle, red screwdriver handle, test tube, pen, toy, pipette
 
 flowpose:
   paths:
@@ -47,6 +48,16 @@ siglip:
     capture_timeout: 2.0
     log_every: 10
 
+harness:
+  # Use a Responses API model available to your configured API endpoint.
+  model: "qwen3.5-plus"
+  api_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  api_key_env: DASHSCOPE_API_KEY
+  max_turns: 24
+  timeout_s: 120
+  max_run_s: 900
+  max_observation_age_s: 5.0
+
 marvin:
   object_yaml_path: MarvinDocker/robotaction/data/tool/tool.yaml
   task_yaml_path: MarvinDocker/robotaction/data/tool/task_siglip.yaml
@@ -66,21 +77,21 @@ realsense:
       camera_name: camera_head
       camera_namespace: camera_head
       # serial_no: _347622076256
-      serial_no: _349522070492
+      serial_no: _347622076256
       rgb_camera.color_profile: 640x480x30
       depth_module.depth_profile: 640x480x30
     head:
       camera_name: camera_head
       camera_namespace: camera_head
       # serial_no: _347622076256
-      serial_no: _349522070492
+      serial_no: _347622076256
       rgb_camera.color_profile: 640x480x30
       depth_module.depth_profile: 640x480x30
     left:
       camera_name: camera_left_wrist
       camera_namespace: camera_left_wrist
       # serial_no: _427622273358
-      serial_no: _260322279201
+      serial_no: _427622274205
       rgb_camera.color_profile: 640x480x30
       depth_module.color_profile: 640x480x30
       depth_module.depth_profile: 640x480x30
@@ -88,7 +99,7 @@ realsense:
       camera_name: camera_right_wrist
       camera_namespace: camera_right_wrist
       # serial_no: _427622271647
-      serial_no: _260322270856
+      serial_no: _427622272953
       rgb_camera.color_profile: 640x480x30
       depth_module.color_profile: 640x480x30
       depth_module.depth_profile: 640x480x30

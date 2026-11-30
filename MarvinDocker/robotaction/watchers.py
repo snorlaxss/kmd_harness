@@ -80,6 +80,8 @@ class TaskProgressWatcher:
         self._last_msg_time: Optional[float] = None
         self._seen_active = False
         self._seen_zero = False
+        self._cycle_started = False
+        self._cycle_completed = False
         self._reset_time = time.time()
         self._sub = node.create_subscription(
             Float32,
@@ -95,6 +97,11 @@ class TaskProgressWatcher:
         with self._lock:
             if now < self._reset_time:
                 return
+            # The controller emits 1.0 and then 0.0 in the same home callback.
+            if 0.0 <= value < 1.0:
+                self._cycle_started = True
+            elif value == 1.0 and self._cycle_started:
+                self._cycle_completed = True
             self._latest_value = value
             self._last_msg_time = now
             if value > 1e-6:
@@ -108,7 +115,13 @@ class TaskProgressWatcher:
             self._last_msg_time = None
             self._seen_active = False
             self._seen_zero = False
+            self._cycle_started = False
+            self._cycle_completed = False
             self._reset_time = time.time()
+
+    def cycle_completed(self):
+        with self._lock:
+            return self._cycle_completed
 
     def is_finished(self, silence_after_zero=1, finish_percentage=0.99):
         now = time.time()

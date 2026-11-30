@@ -42,6 +42,28 @@ AUTO_APP_CONFIG_PATH = os.getenv(
 )
 
 
+def _load_harness_env_file():
+    env_path = os.path.join(AUTO_APP_DIR, ".env")
+    if not os.path.isfile(env_path):
+        return
+    allowed = {"DASHSCOPE_API_KEY", "HARNESS_MODEL", "HARNESS_API_BASE_URL"}
+    with open(env_path, "r", encoding="utf-8") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if separator and key in allowed and not os.getenv(key):
+                value = value.strip().strip("\"'")
+                os.environ[key] = value
+
+
+_load_harness_env_file()
+
+
 def _ensure_localhost_no_proxy():
     localhost_hosts = ["127.0.0.1", "localhost", "::1"]
     for key in ("NO_PROXY", "no_proxy"):
@@ -106,7 +128,7 @@ except ImportError:
     HAS_KEYPOINT_MSG = False
 
 SAM3_DOCKER_DIR = os.path.join(AUTO_APP_DIR, "Sam3Docker")
-SAM3_SOURCE_DIR = os.path.join(SAM3_DOCKER_DIR, "sam3-main")
+SAM3_SOURCE_DIR = str(Path(os.getenv("SAM31_SOURCE_DIR", Path(AUTO_APP_DIR).parent / "adct" / "sam3")).resolve())
 if os.path.isdir(SAM3_SOURCE_DIR) and SAM3_SOURCE_DIR not in sys.path:
     sys.path.insert(0, SAM3_SOURCE_DIR)
 
@@ -118,11 +140,12 @@ for _path in (FLOWPOSE_PY_RUNNER_DIR, FLOWPOSE_SOURCE_DIR):
         sys.path.insert(0, _path)
 
 try:
-    from sam3.model_builder import build_sam3_image_model
+    from sam3 import model_builder as sam3_builder
+    from sam3.model.sam3_multiplex_detector import Sam3MultiplexDetector
     from sam3.model.sam3_image_processor import Sam3Processor
     SAM3_IMPORT_ERROR = None
 except Exception as e:
-    build_sam3_image_model = None
+    sam3_builder = None
     Sam3Processor = None
     SAM3_IMPORT_ERROR = e
 
@@ -140,6 +163,7 @@ try:
         normalize_obj_name,
         normalize_state_text,
         transform_to_matrix,
+        matrix_to_transform_stamped,
     )
     from robotaction.execution import FusionExecutionMixin
     from robotaction.tf_helpers import FusionTfMixin
@@ -2204,11 +2228,15 @@ class TaskSiglipVerifier:
         history = []
         latest = None
         while rclpy.ok() and not _task_loop_stop_event.is_set():
-            remaining = max(0.1, deadline - time.time())
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
             result = self.predict_once(camera_arm, timeout=min(remaining, 2.0))
             actual = normalize_state_text(
                 result.get("best_state_name") or result.get("best_category")
             )
+            if time.time() > deadline or _task_loop_stop_event.is_set():
+                break
             latest = actual
             history.append(actual)
             history = history[-stable_frames:]
@@ -2217,10 +2245,10 @@ class TaskSiglipVerifier:
                 f"expected='{expected}', sim={float(result.get('best_similarity', 0.0)):.4f}"
             )
             if len(history) >= stable_frames and len(set(history)) == 1:
-                return history[-1] == expected, actual
+                return history[-1] == expected, actual, True
             if time.time() >= deadline:
                 break
-        return False, latest
+        return False, latest, False
 
 
 class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
@@ -2347,14 +2375,14 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
         )
         return effective_step
 
-    def _execute_step_once(self, step: Step, inst: str):
+    def _execute_step_once(self, step: Step, inst: str, transform=None):
         step = self._step_with_target_overrides(step, inst)
         get_last_arm = getattr(self.arm_resolver, "_get_last_arm", None)
         previous_arm = get_last_arm() if callable(get_last_arm) else self.last_arm
 
         # The parent resolves the current arm and builds keypoints, but does not
         # publish them yet. This leaves a safe point to home the previous arm.
-        kps = super()._execute_step_once(step, inst)
+        kps = super()._execute_step_once(step, inst, transform=transform)
         current_arm = self.last_arm
 
         previous_name = str(previous_arm or "").strip().lower()
@@ -2368,7 +2396,7 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
             self._publish_arm_home_three_times(previous_name)
         return kps
 
-    def _wait_step_finished(self, step: Step):
+    def _wait_step_finished(self, step: Step, *, home=False):
         start = time.time()
         finish_percentage = 1.0
         min_action_duration = max(0.0, float(getattr(step, "min_action_duration", 0.0) or 0.0))
@@ -2395,8 +2423,10 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
                 silence_after_zero=0.5,
                 finish_percentage=finish_percentage,
             )
+            if home:
+                finish_seen = watcher.cycle_completed()
             if finish_seen and elapsed >= min_action_duration:
-                self.get_logger().info("[TaskLoop] 当前动作完成")
+                self.get_logger().info("[Harness] home confirmed; refreshing scene" if home else "[TaskLoop] 当前动作完成")
                 return TaskStatus.SUCCESS
             if finish_seen and not early_finish_logged:
                 early_finish_logged = True
@@ -2432,7 +2462,7 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
             return ["head"]
         return list(arms)
 
-    def _verify_step_with_siglip(self, step):
+    def _verify_step_with_siglip(self, step, evidence=None):
         verification = getattr(step, "verification", None)
         if not verification:
             return TaskStatus.SUCCESS
@@ -2460,7 +2490,7 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
         latest_actual = None
         for camera_arm in camera_arms:
             try:
-                matched, actual = self.siglip_verifier.wait_expected(
+                matched, actual, stable = self.siglip_verifier.wait_expected(
                     expected=expected,
                     camera_arm=camera_arm,
                     timeout=timeout,
@@ -2468,10 +2498,13 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
                 )
             except Exception as exc:
                 actual = f"error: {exc}"
-                matched = False
+                matched = stable = False
                 self.get_logger().warning(
                     f"[TaskSiglip] camera='{camera_arm}' inference failed: {exc}"
                 )
+            if evidence is not None:
+                evidence.update(camera=camera_arm, expected=expected, actual=actual,
+                                matched=bool(matched), stable=stable, required_stable_frames=stable_frames)
             latest_actual = actual or latest_actual
             if matched:
                 self.siglip_verification_failed = False
@@ -2485,7 +2518,7 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
             f"[TaskSiglip] verification failed: expected='{expected}', "
             f"camera='{arm_desc}', actual='{latest_actual or '<timeout>'}'"
         )
-        if verification.get("on_failure") == "home":
+        if evidence is None and verification.get("on_failure") == "home":
             arm = str(self.last_arm or "").strip().lower()
             if arm in {"left", "right"}:
                 self.get_logger().warning(
@@ -2498,126 +2531,66 @@ class TaskLoopActionNode(FusionExecutionMixin, FusionTfMixin, Node):
                 )
         return TaskStatus.FAIL
 
-    def select_target_instance(self):
-        if not self.task_steps:
-            return None
-        first_step = self.task_steps[0]
-        if _ros2_node is not None:
-            getter = getattr(_ros2_node, "current_object_child_frames", None)
-            if callable(getter):
-                latest_frames = set(getter())
-                if not latest_frames:
-                    self.get_logger().info(
-                        "[TaskLoop] latest perception contains no object TF; "
-                        "skip historical TF buffer fallback"
-                    )
-                    return None
-                frames = {frame: None for frame in latest_frames}
-                return self._select_instance(first_step, frames)
+    def run_harness_action(self, object_name, instance_id, action_name, transform=None):
+        """Run one model-selected action through the existing calibrated executor."""
+        template = self.object_templates.get(object_name)
+        if not isinstance(template, dict) or action_name not in template:
+            return {"ok": False, "error": "Action is not present in the calibrated object template",
+                    "execution_status": "not_started"}
 
-        # Compatibility fallback for deployments without the local perception
-        # cache. In the integrated task-loop app, the cache above is authoritative
-        # and prevents stale transforms from an earlier frame being selected.
-        frames = self._wait_target_instances_ready(
-            first_step.target_names(),
-            timeout=2.0,
-            settle_time=0.1,
-            poll_interval=0.1,
-        )
-        return self._select_instance(first_step, frames)
-
-    def _refresh_retry_instance(self, step, current_inst):
-        if self._is_absolute_home_step(step):
-            return step.primary_target()
-        target = current_inst or step.target_names()
-        empty_confirmations = max(
-            1,
-            int(os.getenv("TASK_LOOP_EMPTY_CONFIRMATIONS", "3")),
-        )
-        empty_retry_interval = max(
-            0.0,
-            float(os.getenv("TASK_LOOP_EMPTY_RETRY_INTERVAL_SEC", "0.5")),
-        )
-        for attempt in range(1, empty_confirmations + 1):
-            if _task_loop_stop_event.is_set():
-                return None
-            ok = _trigger_fresh_tf_perception(
-                reason="task_siglip_retry",
-                target=target,
-                force=True,
-            )
-            if ok:
-                refreshed_inst = self.select_target_instance()
-                if refreshed_inst:
-                    self.get_logger().info(
-                        f"[TaskSiglip] retry perception selected='{refreshed_inst}' "
-                        f"(previous='{current_inst}', attempt={attempt}/{empty_confirmations})"
-                    )
-                    return refreshed_inst
-                self.get_logger().warning(
-                    f"[TaskSiglip] retry perception found no target: "
-                    f"{attempt}/{empty_confirmations}; skip stale TF reuse"
-                )
-            else:
-                self.get_logger().warning(
-                    f"[TaskSiglip] retry perception failed: "
-                    f"{attempt}/{empty_confirmations}, target='{target}'"
-                )
-            if attempt < empty_confirmations and empty_retry_interval > 0:
-                time.sleep(empty_retry_interval)
-
-        self.get_logger().warning(
-            f"[TaskSiglip] retry perception confirmed no target after "
-            f"{empty_confirmations} attempts; stop retry"
-        )
-        return None
-
-    def run_task_for_instance(self, inst):
-        self.active_steps = list(self.task_steps)
+        defaults = next((step for step in self.task_steps
+                         if step.action_name == action_name and self._is_absolute_home_step(step) == (object_name == "home")), None)
+        if defaults is not None:
+            step = copy.copy(defaults)
+            step.target = object_name
+        else:
+            step = Step(action_name=action_name, target=object_name, arm="correct", speed=0.5,
+                        correction_mode="org", finish_home=False)
+        self.active_state = "harness"
+        self.active_steps = [step]
         self.active_step_idx = 0
-        self.siglip_verification_failed = False
-        for idx, step in enumerate(self.active_steps):
-            if _task_loop_stop_event.is_set():
-                return TaskStatus.STOP
-            self.active_step_idx = idx
-            retry_count = 0
-            while rclpy.ok() and not _task_loop_stop_event.is_set():
-                self._publish_current_action(step, phase="run")
+        self.task_progress_watcher.reset()
+        self._publish_current_action(step, phase="harness")
+
+        status = self._run_step(step, instance_id, transform=transform)
+        if status != TaskStatus.SUCCESS:
+            return {"ok": False, "error": "The calibrated action could not be started",
+                    "execution_status": "not_started"}
+        status = self._wait_step_finished(step)
+        if status != TaskStatus.SUCCESS:
+            _task_loop_stop_event.set()
+            return {"ok": False, "error": "Action completion was not confirmed; stopping the Harness",
+                    "execution_status": "unknown", "operator_check_required": True}
+
+        evidence = {}
+        status = self._verify_step_with_siglip(step, evidence)
+        if status != TaskStatus.SUCCESS:
+            confirmed_empty = (action_name == "pick" and evidence.get("stable")
+                               and evidence.get("required_stable_frames", 0) >= 2
+                               and evidence.get("expected") == "grasping"
+                               and evidence.get("actual") == "not grasping"
+                               and self.last_arm in ("left", "right") and evidence.get("camera") == self.last_arm
+                               and step.verification.get("on_failure") == "home")
+            if confirmed_empty and not _task_loop_stop_event.is_set():
                 self.task_progress_watcher.reset()
-                run_inst = inst
-                if self._is_absolute_home_step(step):
-                    run_inst = step.primary_target()
-                retry_suffix = f", retry={retry_count}" if retry_count else ""
-                self.get_logger().info(
-                    f"[TaskLoop] step={idx + 1}/{len(self.active_steps)} "
-                    f"target='{step.display_target()}' selected='{run_inst}' "
-                    f"action='{step.action_name}'{retry_suffix}"
-                )
-                status = self._run_step(step, run_inst)
-                if status != TaskStatus.SUCCESS:
-                    return status
-                status = self._wait_step_finished(step)
-                if status != TaskStatus.SUCCESS:
-                    return status
-                status = self._verify_step_with_siglip(step)
-                if status == TaskStatus.SUCCESS:
-                    break
-                if getattr(step, "verification", None):
-                    retry_count += 1
-                    self.get_logger().warning(
-                        f"[TaskSiglip] verification failed; retry current step "
-                        f"action='{step.action_name}', selected='{run_inst}', retry={retry_count}"
-                    )
-                    refreshed_inst = self._refresh_retry_instance(step, run_inst)
-                    if not refreshed_inst:
-                        return TaskStatus.FAIL
-                    inst = refreshed_inst
-                    time.sleep(float(os.getenv("TASK_SIGLIP_RETRY_SETTLE_SEC", "0.2")))
-                    continue
-                return status
-            if _task_loop_stop_event.is_set():
-                return TaskStatus.STOP
-        return TaskStatus.SUCCESS
+                self.get_logger().warning(f"[Harness] stable empty grasp; waiting for home: {self.last_arm}")
+                self.publish_kp_separately([{"name": "home", "arm": self.last_arm, "poses": [],
+                                             "constraints": [100, 100, 100], "speed": 1.0,
+                                             "gripper_value": [0.0, 0.0], "time": [0.0, 0.1]}])
+                if self._wait_step_finished(step, home=True) == TaskStatus.SUCCESS:
+                    self.siglip_verification_failed = False
+                    return {"ok": False, "execution_status": "completed", "empty_grasp_recovered": True,
+                            "error": "Empty grasp; home confirmed. Choose from the new scene.", "siglip2": evidence}
+                _task_loop_stop_event.set()
+                return {"ok": False, "execution_status": "unknown", "operator_check_required": True,
+                        "error": "Empty grasp; home completion was not confirmed", "siglip2": evidence}
+            _task_loop_stop_event.set()
+            return {"ok": False, "error": "SigLIP verification failed; stopping the Harness",
+                    "execution_status": "completed", "verification_failed": True, "siglip2": evidence}
+        return {"ok": True, "execution_status": "completed",
+                "object": object_name, "instance_id": instance_id, "action": action_name,
+                "arm": self.last_arm, "siglip2": evidence or None}
+
 
 
 def init_ros2():
@@ -2744,9 +2717,9 @@ def _default_marvin_config_value(key, env_name, fallback):
 def _format_marvin_action_status():
     node = _robotaction_node
     if node is None:
-        return "TaskLoop动作端未启动"
+        return "Marvin 动作端未启动"
     if getattr(node, "_fresh_tf_paused", False):
-        return "TaskLoop动作端已暂停"
+        return "Marvin 动作端已暂停"
 
     active_state = getattr(node, "active_state", None)
     active_steps = getattr(node, "active_steps", []) or []
@@ -2763,7 +2736,7 @@ def _format_marvin_action_status():
         step_text = "idle"
 
     return (
-        "TaskLoop动作端运行中\n"
+        "Marvin 动作端运行中\n"
         f"- active_state: {active_state or '<none>'}\n"
         f"- step: {step_text}\n"
         f"- last_arm: {getattr(node, 'last_arm', None) or '<none>'}"
@@ -2811,10 +2784,11 @@ def start_task_loop_node(
     object_tf_topic="",
     base_frame=None,
     camera_frames=None,
+    node_class=TaskLoopActionNode,
 ):
     global _robotaction_node, _robotaction_config
 
-    if TaskLoopActionNode is None:
+    if node_class is None:
         raise RuntimeError(f"TaskLoop robotaction import failed: {ROBOTACTION_IMPORT_ERROR}")
 
     ros_node = init_ros2()
@@ -2838,7 +2812,7 @@ def start_task_loop_node(
         raise FileNotFoundError(f"Marvin task YAML not found: {task_yaml_path}")
 
     config = {
-        "mode": "task_loop",
+        "node_class": node_class,
         "object_yaml_path": object_yaml_path,
         "task_yaml_path": task_yaml_path,
         "progress_topic": progress_topic,
@@ -2850,10 +2824,10 @@ def start_task_loop_node(
     with _robotaction_lock:
         if _robotaction_node is not None:
             if _robotaction_config == config:
-                return _robotaction_node, "TaskLoop动作端已在运行"
+                return _robotaction_node, "Marvin 动作端已在运行"
             _stop_marvin_action_node_locked(publish_home=False, destroy=True)
 
-        node = TaskLoopActionNode(
+        node = node_class(
             object_yaml_path=object_yaml_path,
             task_yaml_path=task_yaml_path,
             progress_topic=progress_topic,
@@ -2867,7 +2841,7 @@ def start_task_loop_node(
         ros_node.get_logger().info(
             f"TaskLoop robotaction started: object_yaml={object_yaml_path}, task_yaml={task_yaml_path}"
         )
-        return node, "TaskLoop动作端已启动，按 task.yaml 循环发布 /fusion_pose"
+        return node, "动作端已就绪"
 
 
 def stop_task_loop(publish_home=False):
@@ -2895,33 +2869,38 @@ def _load_sam3_config():
 
 
 def _resolve_sam3_checkpoint(raw_checkpoint=""):
-    env_checkpoint = os.getenv("SAM3_CHECKPOINT", "").strip()
-    candidate = env_checkpoint or str(raw_checkpoint or "").strip()
+    path = Path(os.getenv("SAM3_CHECKPOINT") or raw_checkpoint or
+                Path(SAM3_SOURCE_DIR) / "sam3.1_multiplex.pt").expanduser()
+    path = Path(AUTO_APP_DIR) / path
+    if not path.is_file():
+        raise FileNotFoundError(f"SAM 3.1 checkpoint missing: {path}")
+    return str(path)
 
-    if candidate and os.path.isfile(candidate):
-        return candidate
 
-    if candidate.startswith("/workspace/"):
-        mapped = os.path.join(SAM3_DOCKER_DIR, candidate[len("/workspace/"):])
-        if os.path.isfile(mapped):
-            return mapped
-
-    if candidate:
-        mapped = os.path.join(AUTO_APP_DIR, candidate)
-        if os.path.isfile(mapped):
-            return mapped
-        mapped = os.path.join(SAM3_DOCKER_DIR, candidate)
-        if os.path.isfile(mapped):
-            return mapped
-
-    fallback = os.path.join(SAM3_DOCKER_DIR, "model", "sam3.pt")
-    if os.path.isfile(fallback):
-        return fallback
-
-    raise FileNotFoundError(
-        "SAM3 checkpoint not found. Set SAM3_CHECKPOINT or place sam3.pt under "
-        f"{os.path.join(SAM3_DOCKER_DIR, 'model')}"
+def _build_sam31_detector(checkpoint_path, device):
+    # Build the detector from the official multiplex architecture for single RGB-D frames.
+    backbone = sam3_builder.SAM3VLBackboneTri(
+        visual=sam3_builder._create_multiplex_tri_backbone(),
+        text=sam3_builder._create_text_encoder(str(Path(SAM3_SOURCE_DIR) / "sam3/assets/bpe_simple_vocab_16e6.txt.gz")),
+        scalp=0,
     )
+    detector = Sam3MultiplexDetector(
+        num_feature_levels=1, backbone=backbone,
+        transformer=sam3_builder._create_sam3_transformer(),
+        segmentation_head=sam3_builder._create_segmentation_head(),
+        semantic_segmentation_head=None,
+        input_geometry_encoder=sam3_builder._create_geometry_encoder(),
+        use_early_fusion=True, use_dot_prod_scoring=True,
+        dot_prod_scoring=sam3_builder._create_dot_product_scoring(),
+        supervise_joint_box_scores=True, is_multiplex=True,
+    )
+    weights = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
+    weights = weights.get("model", weights)
+    detector.load_state_dict({
+        key.removeprefix("detector."): tensor
+        for key, tensor in weights.items() if key.startswith("detector.")
+    }, strict=True)
+    return detector.to(device).eval()
 
 
 def _parse_semantic_prompts(prompts_text):
@@ -2976,12 +2955,12 @@ def _bbox_containment(inner_bbox, outer_bbox):
 
 class Sam3SemanticSegmenter:
     def __init__(self, device, checkpoint_path=None, score_threshold=None):
-        if build_sam3_image_model is None or Sam3Processor is None:
+        if sam3_builder is None or Sam3Processor is None:
             raise RuntimeError(f"SAM3 import failed: {SAM3_IMPORT_ERROR}")
 
         cfg = _load_sam3_config()
         sam3_cfg = cfg.get("sam3", {}) if isinstance(cfg, dict) else {}
-        raw_checkpoint = checkpoint_path or sam3_cfg.get("checkpoint_path", "")
+        raw_checkpoint = checkpoint_path or sam3_cfg.get("multiplex_checkpoint_path", "")
         self.checkpoint_path = _resolve_sam3_checkpoint(raw_checkpoint)
         self.score_threshold = float(
             os.getenv(
@@ -3019,21 +2998,16 @@ class Sam3SemanticSegmenter:
         )
         self.device = "cuda" if str(device).startswith("cuda") and torch.cuda.is_available() else "cpu"
 
-        print(f"Loading SAM3 model from {self.checkpoint_path} on {self.device}...")
+        print(f"Loading SAM 3.1 multiplex detector from {self.checkpoint_path} on {self.device}...")
         t0 = time.time()
-        self.model = build_sam3_image_model(
-            checkpoint_path=self.checkpoint_path,
-            load_from_HF=False,
-            enable_segmentation=True,
-            device=self.device,
-        )
+        self.model = _build_sam31_detector(self.checkpoint_path, self.device)
         self.processor = Sam3Processor(
             self.model,
             device=self.device,
             confidence_threshold=self.score_threshold,
         )
         print(
-            f"SAM3 model loaded in {time.time() - t0:.2f}s, "
+            f"SAM 3.1 multiplex detector loaded in {time.time() - t0:.2f}s, "
             f"score_threshold={self.score_threshold}, dedup_iou_threshold={self.dedup_iou_threshold}, "
             f"suppress_contained_masks={self.suppress_contained_masks}, "
             f"containment_threshold={self.containment_threshold}, "
@@ -3043,6 +3017,10 @@ class Sam3SemanticSegmenter:
 
     @torch.inference_mode()
     def segment(self, color_image_bgr, prompts, suppress_contained_masks=None):
+        with torch.autocast(device_type=self.device, dtype=torch.bfloat16):
+            return self._segment_frame(color_image_bgr, prompts, suppress_contained_masks)
+
+    def _segment_frame(self, color_image_bgr, prompts, suppress_contained_masks):
         prompts = _parse_semantic_prompts(prompts)
         if not prompts:
             return [], [], [], []
@@ -3069,9 +3047,9 @@ class Sam3SemanticSegmenter:
                 continue
 
             current_masks = current_masks.detach().cpu().numpy()
-            current_scores = current_scores.detach().cpu().numpy()
+            current_scores = current_scores.detach().float().cpu().numpy()
             if current_boxes is not None:
-                current_boxes = current_boxes.detach().cpu().numpy()
+                current_boxes = current_boxes.detach().float().cpu().numpy()
 
             for i, score_raw in enumerate(current_scores):
                 score = float(score_raw)
@@ -3521,9 +3499,8 @@ def create_gradio_interface():
         "tracking_enabled": False,
         "perception_lock": threading.RLock(),
         "ui_lock": threading.Lock(),
-        "latest_task_loop_image": None,
-        "latest_task_loop_status": "",
-        "latest_task_loop_iteration": 0,
+        "latest_perception_image": None,
+        "harness_generation": 0,
         "suppress_contained_masks": _env_bool("SAM3_SUPPRESS_CONTAINED_MASKS", True),
     }
 
@@ -3746,12 +3723,6 @@ def create_gradio_interface():
         if _ros2_node is not None:
             _ros2_node.clear_object_tf_cache()
 
-        cv2.imshow("RealSense Color", color_image)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q") or key == 27:  # q 或 Esc 退出
-            cv2.destroyAllWindows()
-            return None, f"{init_msg}\n❌ 用户中断"    
-
         state_dict["color_image"] = color_image
         state_dict["depth_image"] = depth_image
         state_dict["depth_scale"] = depth_scale
@@ -3886,14 +3857,12 @@ def create_gradio_interface():
     def capture_segment_pose_default(suppress_contained_masks):
         image, _status = capture_segment_pose(DEFAULT_SAM3_PROMPTS, suppress_contained_masks)
         with state_dict["ui_lock"]:
-            state_dict["latest_task_loop_image"] = image
-            state_dict["latest_task_loop_status"] = str(_status or "")
-            state_dict["latest_task_loop_iteration"] = 0
+            state_dict["latest_perception_image"] = image
         return image
 
-    def latest_task_loop_image():
+    def latest_perception_image():
         with state_dict["ui_lock"]:
-            image = state_dict.get("latest_task_loop_image")
+            image = state_dict.get("latest_perception_image")
         if image is None:
             return gr.update()
         return image
@@ -3935,160 +3904,189 @@ def create_gradio_interface():
 
     # ==================== Marvin Action Execution Functions ====================
 
-    def _task_prompts_text(task_yaml_path):
-        steps = _load_task_yaml_steps(task_yaml_path)
-        prompts = []
-        for step in steps:
-            for target in step.target_names():
-                if normalize_obj_name(target) == "home":
-                    continue
-                text = str(target).strip().replace("_", " ")
-                if text and text not in prompts:
-                    prompts.append(text)
-        return ", ".join(prompts) if prompts else DEFAULT_SAM3_PROMPTS
+    def _task_harness_worker(instruction, model, generation):
+        node = _robotaction_node
+        if node is None or generation != state_dict["harness_generation"]:
+            print("[Harness] action node is not running")
+            return
+        stream = None
+        try:
+            from harness_scene import LatestScene
+            from task_harness import ResponsesTaskHarness
 
-    def _task_loop_worker(task_yaml_path):
-        max_iterations = int(os.getenv("TASK_LOOP_MAX_ITERATIONS", "100"))
-        empty_confirmations = max(
-            1,
-            int(os.getenv("TASK_LOOP_EMPTY_CONFIRMATIONS", "3")),
-        )
-        empty_retry_interval = max(
-            0.0,
-            float(os.getenv("TASK_LOOP_EMPTY_RETRY_INTERVAL_SEC", "0.5")),
-        )
-        consecutive_empty = 0
-        task_steps = _load_task_yaml_steps(task_yaml_path)
-        first_step = task_steps[0] if task_steps else None
-        target_norms = {
-            normalize_obj_name(target)
-            for target in (first_step.target_names() if first_step is not None else [])
-        }
-        prompts_text = _task_prompts_text(task_yaml_path)
-        suppress_contained = state_dict["suppress_contained_masks"]
-        auto_cfg = _load_auto_app_config()
-        fresh_tf_cfg = auto_cfg.get("fresh_tf", {}) if isinstance(auto_cfg, dict) else {}
-        reuse_manual_first_frame = _env_bool(
-            "TASK_LOOP_REUSE_MANUAL_FIRST_FRAME",
-            bool(fresh_tf_cfg.get("reuse_manual_first_frame", False)),
-        )
-        for iteration in range(1, max_iterations + 1):
-            if _task_loop_stop_event.is_set():
-                print("[TaskLoop] stop requested")
-                break
+            object_actions = {
+                str(name): sorted(actions)
+                for name, actions in node.object_templates.items()
+                if isinstance(actions, dict) and actions
+            }
+            home_actions = object_actions.pop("home", [])
+            place_enabled = "location" in home_actions and any(
+                node._is_absolute_home_step(step) and step.action_name == "location"
+                for step in node.task_steps
+            )
+            template_by_normalized_name = {
+                normalize_obj_name(name): name for name in object_actions
+            }
+            if not object_actions:
+                raise RuntimeError("No calibrated object actions are configured in tool.yaml")
+            prompts = ", ".join(name.replace("_", " ") for name in object_actions)
+            auto_cfg = _load_auto_app_config()
+            harness_cfg = auto_cfg.get("harness", {}) if isinstance(auto_cfg, dict) else {}
+            if not isinstance(harness_cfg, dict):
+                harness_cfg = {}
 
-            latest_frames = set()
-            if _ros2_node is not None:
-                getter = getattr(_ros2_node, "current_object_child_frames", None)
-                if callable(getter):
-                    latest_frames = set(getter())
-            manual_has_task_target = any(
-                normalize_obj_name(frame) in target_norms
-                for frame in latest_frames
-            )
-            use_manual_first_frame = (
-                reuse_manual_first_frame
-                and
-                iteration == 1
-                and state_dict.get("pose_results") is not None
-                and state_dict.get("labels")
-                and _ros2_node is not None
-                and getattr(_ros2_node, "latest_object_tf_cache", None) is not None
-                and manual_has_task_target
-            )
-            if use_manual_first_frame:
-                status_text = "✅ 使用手动捕获的上一帧FlowPose结果作为第1轮TF"
-                if _ros2_node is not None:
-                    with contextlib.suppress(Exception):
-                        _ros2_node.republish_latest_object_tfs()
-                    time.sleep(float(os.getenv("TASK_LOOP_MANUAL_TF_SETTLE_SEC", "0.2")))
-                print(f"[TaskLoop] perception iteration={iteration}: {status_text}")
-            else:
-                if iteration == 1 and latest_frames:
-                    debug_frames = ", ".join(
-                        f"{frame}->{normalize_obj_name(frame)}"
-                        for frame in sorted(latest_frames)
-                    )
-                    print(
-                        "[TaskLoop] manual frame has no task target; recapturing. "
-                        f"available={debug_frames}, targets={sorted(target_norms)}"
-                    )
+            reported = {}
+            def stopped():
+                return generation != state_dict["harness_generation"] or _task_loop_stop_event.is_set()
+
+            after_action = 0.0
+
+            def capture_scene():
+                if generation != state_dict["harness_generation"] or _task_loop_stop_event.is_set():
+                    return {"ok": False, "error": "Harness run was stopped"}
                 with state_dict["perception_lock"]:
-                    image, status = _capture_segment_pose_impl(prompts_text, suppress_contained)
-                status_text = str(status or "")
+                    stamp = node.get_clock().now().to_msg()
+                    image, status = _capture_segment_pose_impl(
+                        prompts, state_dict["suppress_contained_masks"],
+                    )
+                    area = (state_dict.get("data_results") or {}).get("work_area", {})
+                    statuses = area.get("statuses", [])
+                    masks_count = len(state_dict.get("sam3_detections") or [])
+                status = str(status or "")
                 with state_dict["ui_lock"]:
-                    state_dict["latest_task_loop_image"] = image
-                    state_dict["latest_task_loop_status"] = status_text
-                    state_dict["latest_task_loop_iteration"] = iteration
-                print(f"[TaskLoop] perception iteration={iteration}: {status_text}")
-                if "✅ FlowPose完成" not in status_text:
-                    consecutive_empty += 1
-                    print(
-                        f"[TaskLoop] no FlowPose result: "
-                        f"{consecutive_empty}/{empty_confirmations}"
-                    )
-                    if consecutive_empty >= empty_confirmations:
-                        print(
-                            "[TaskLoop] no target confirmed in consecutive frames; "
-                            "stop loop"
-                        )
-                        break
-                    if empty_retry_interval > 0:
-                        time.sleep(empty_retry_interval)
-                    continue
+                    state_dict["latest_perception_image"] = image
+                empty_scene = "⚠️ SAM3未检测到目标:" in status
+                if "✅ FlowPose完成" not in status and not empty_scene:
+                    return {"ok": False, "error": status or "SAM3/FlowPose did not produce a fresh scene"}
 
-            node = _robotaction_node
-            if node is None:
-                print("[TaskLoop] action node stopped")
-                break
+                objects = []
+                transforms = {}
+                index = 0
+                for row, matrix in zip(statuses, area.get("base_poses", [])):
+                    if not row["in_area"]:
+                        continue
+                    index += 1
+                    label = row["label"]
+                    name = template_by_normalized_name.get(normalize_obj_name(label))
+                    if name is None:
+                        continue
+                    instance = _make_object_child_frame_id(label, index)
+                    # Freeze the same base->camera->object transform used by the
+                    # workspace filter, before per-frame TF names can be reused.
+                    tf = matrix_to_transform_stamped(np.asarray(matrix), "base_link", instance, stamp)
+                    if node.base_frame != tf.header.frame_id:
+                        return {"ok": False, "error": "Work-area and execution base frames differ"}
+                    transforms[instance] = tf
+                    q = tf.transform.rotation
+                    objects.append({"instance_id": instance, "name": name,
+                                    "available_actions": object_actions[name],
+                                    "pose": {"position_m": row["base_xyz"], "frame": node.base_frame,
+                                             "quaternion_xyzw": [q.x, q.y, q.z, q.w]}})
+                complete = empty_scene or (bool(statuses) and len(statuses) == masks_count
+                    and all(row["status"] in ("in area", "out of area") for row in statuses)
+                    and len(objects) == sum(row["in_area"] for row in statuses))
+                return {"ok": True, "image": image, "status": status, "objects": objects,
+                        "transforms": transforms, "inventory_complete": complete}
 
-            inst = node.select_target_instance()
-            if not inst:
-                consecutive_empty += 1
-                print(
-                    f"[TaskLoop] no remaining task target detected: "
-                    f"{consecutive_empty}/{empty_confirmations}"
-                )
-                if consecutive_empty >= empty_confirmations:
-                    print(
-                        "[TaskLoop] no target confirmed in consecutive frames; "
-                        "stop loop"
-                    )
-                    break
-                if empty_retry_interval > 0:
-                    time.sleep(empty_retry_interval)
-                continue
-
-            consecutive_empty = 0
-            result = node.run_task_for_instance(inst)
-            print(f"[TaskLoop] selected={inst}, result={result}")
-            if result != TaskStatus.SUCCESS:
-                break
-
-        siglip_failed = bool(
-            _robotaction_node is not None
-            and getattr(_robotaction_node, "siglip_verification_failed", False)
-        )
-        if not _task_loop_stop_event.is_set() and not siglip_failed:
-            node = _robotaction_node
-            if node is not None:
+            def observe_scene():
+                reported.clear()
+                scene = stream.read(after_action)
+                if not scene["ok"]:
+                    return scene
+                image = scene["image"]
+                objects = copy.deepcopy(scene["objects"])
+                reported.update((o["instance_id"], o["pose"]["position_m"]) for o in objects)
+                print(f"[Harness] work-area instances={list(reported)} inventory_complete={scene['inventory_complete']}", flush=True)
+                siglip = {"state": "unknown"}
                 try:
-                    print("[TaskLoop] loop ended; publishing both arms home")
-                    node.publish_home_both()
-                    print("[TaskLoop] both arms home published")
-                except Exception as e:
-                    print(f"[TaskLoop] failed to publish both arms home: {e}")
-        elif siglip_failed:
-            print(
-                "[TaskLoop] Siglip verification failed; current arm home already "
-                "published, skip both-arms home"
-            )
-        print("[TaskLoop] loop finished")
+                    prediction = node.siglip_verifier.predict_once("head", timeout=2.0)
+                    siglip = {"state": prediction.get("best_state_name") or prediction.get("best_category"),
+                              "confidence": prediction.get("best_similarity")}
+                except Exception as error:
+                    siglip["error"] = str(error)
+                observation = {"ok": True, "status": scene["status"], "objects": objects, "siglip": siglip, "inventory_complete": scene["inventory_complete"]}
+                if image is not None:
+                    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if ok:
+                        observation["_image_data"] = {"data": encoded.tobytes(), "mime_type": "image/jpeg"}
+                return observation
 
-    def start_task_loop_actions_default():
-        """启动 task.yaml 驱动的循环动作端。"""
+            def execute_action(object, instance_id, action):
+                nonlocal after_action
+                if generation != state_dict["harness_generation"] or _task_loop_stop_event.is_set():
+                    return {"ok": False, "error": "Task was stopped", "execution_status": "not_started"}
+                if _ros2_node is None:
+                    return {"ok": False, "error": "Perception node is not running", "execution_status": "not_started"}
+                if (object, instance_id, action) == ("home", "home", "location") and place_enabled:
+                    result = node.run_harness_action(object, instance_id, action)
+                    after_action = time.monotonic()
+                    return result
+                old_xyz = reported.get(instance_id)
+                if old_xyz is None or node._instance_base_name(instance_id) != normalize_obj_name(object):
+                    return {"ok": False, "error": "Target missing from the reported work-area observation", "execution_status": "not_started"}
+                scene = stream.read(after_action)
+                if not scene["ok"]:
+                    return dict(scene, execution_status="not_started")
+                matches = [o for o in scene["objects"] if o["name"] == object
+                           and np.linalg.norm(np.subtract(o["pose"]["position_m"], old_xyz)) <= 0.03]
+                if len(matches) != 1 or stopped():
+                    return {"ok": False, "error": "Target moved, vanished, ambiguous or task stopped",
+                            "execution_status": "not_started"}
+                instance_id = matches[0]["instance_id"]
+                result = node.run_harness_action(object, instance_id, action, transform=scene["transforms"][instance_id])
+                after_action = time.monotonic()
+                print(f"[Harness] {result}")
+                return result
+
+            planner = ResponsesTaskHarness(
+                model=model,
+                observe=observe_scene,
+                execute=execute_action,
+                objects=object_actions,
+                place_enabled=place_enabled,
+                stopped=stopped,
+                api_base_url=os.getenv("HARNESS_API_BASE_URL") or harness_cfg.get("api_base_url"),
+                api_key=os.getenv(harness_cfg.get("api_key_env", "DASHSCOPE_API_KEY")),
+                max_turns=harness_cfg.get("max_turns", 24),
+                timeout_s=harness_cfg.get("timeout_s", 120),
+                max_run_s=harness_cfg.get("max_run_s", 900),
+            )
+            stream = LatestScene(capture_scene, stopped, float(harness_cfg.get("max_observation_age_s", 5.0)))
+            stream.thread.start()
+            result = planner.run(instruction)
+            print(f"[Harness] completed: {result}")
+        except Exception as error:
+            print(f"[Harness] stopped: {type(error).__name__}: {error}")
+        else:
+            if (result.get("status") == "success" and not planner.holding
+                    and generation == state_dict["harness_generation"]
+                    and not _task_loop_stop_event.is_set()
+                    and not getattr(node, "siglip_verification_failed", False)):
+                try:
+                    node.publish_home_both()
+                except Exception as error:
+                    print(f"[Harness] home command failed: {error}")
+        finally:
+            if stream is not None and stream.thread.ident is not None:
+                stream.close()
+            print("[Harness] worker finished")
+
+    def start_task_harness(instruction, model):
+        """Start one natural-language task with model-selected calibrated actions."""
         global _task_loop_thread
         try:
+            if _task_loop_thread is not None and _task_loop_thread.is_alive():
+                raise RuntimeError("Harness is already running; stop it before starting another task")
+            state_dict["harness_generation"] += 1
+            generation = state_dict["harness_generation"]
+            instruction = str(instruction or "").strip()
+            harness_cfg = _load_auto_app_config().get("harness", {})
+            configured_model = harness_cfg.get("model", "") if isinstance(harness_cfg, dict) else ""
+            model = str(model or os.getenv("HARNESS_MODEL", "") or configured_model).strip()
+            if not instruction:
+                raise ValueError("请先输入自然语言任务")
+            if not model:
+                raise ValueError("请填写 Harness 使用的模型名称，或设置 HARNESS_MODEL")
             ensure_models_ready()
             node, msg = start_task_loop_node(
                 object_yaml_path=DEFAULT_MARVIN_OBJECT_YAML,
@@ -4099,25 +4097,27 @@ def create_gradio_interface():
             )
             state_dict["marvin_action_node"] = node
             _task_loop_stop_event.clear()
+            node.siglip_verification_failed = False
             if _task_loop_thread is None or not _task_loop_thread.is_alive():
                 _task_loop_thread = threading.Thread(
-                    target=_task_loop_worker,
-                    args=(DEFAULT_MARVIN_TASK_YAML,),
-                    name="task-loop-worker",
+                    target=_task_harness_worker,
+                    args=(instruction, model, generation),
+                    name="task-harness-worker",
                     daemon=True,
                 )
                 _task_loop_thread.start()
-            return f"✅ {msg}\n{_format_marvin_action_status()}", _format_marvin_action_status()
+            return f"✅ Harness 已启动: {instruction}\n模型: {model}\n{msg}", _format_marvin_action_status()
         except Exception as e:
             state_dict["marvin_action_node"] = None
-            return f"❌ TaskLoop动作端启动失败: {e}", _format_marvin_action_status()
+            return f"❌ Harness 启动失败: {e}", _format_marvin_action_status()
 
     def stop_marvin_actions():
         """停止 task loop，不额外发布home。"""
+        state_dict["harness_generation"] += 1
         stop_task_loop(publish_home=False)
         stopped = stop_marvin_action_node(publish_home=False, destroy=True)
         state_dict["marvin_action_node"] = _robotaction_node
-        msg = "✅ TaskLoop动作端已停止" if stopped else "⚠️ TaskLoop动作端未运行"
+        msg = "✅ Marvin 动作端已停止" if stopped else "⚠️ Marvin 动作端未运行"
         return msg, _format_marvin_action_status()
 
     def marvin_home_both():
@@ -4145,6 +4145,9 @@ def create_gradio_interface():
             return f"❌ Marvin启动脚本不存在: {script_path}", _format_marvin_action_status()
         workdir = os.path.dirname(script_path)
         env = os.environ.copy()
+        # RViz uses system Qt; OpenCV may export its own incompatible plugins.
+        if "/cv2/qt/plugins" in env.get("QT_QPA_PLATFORM_PLUGIN_PATH", ""):
+            env.pop("QT_QPA_PLATFORM_PLUGIN_PATH")
         env.setdefault("TMUX_ATTACH", "0")
         env.setdefault("ROS_WS", workdir)
         cmd = ["bash", script_path, *[str(arg) for arg in args if str(arg)]]
@@ -4206,8 +4209,8 @@ def create_gradio_interface():
 
     with gr.Blocks(title="SAM3 + FlowPose Task Loop") as demo:
         gr.Markdown("# 🎯 SAM3 + FlowPose Task Loop")
-        gr.Markdown("### 步骤: 1️⃣ 程序自动初始化 → 2️⃣ 捕获front相机并完成SAM3+FlowPose → 3️⃣ 按 task.yaml 循环执行")
-        task_loop_image_timer = gr.Timer(
+        gr.Markdown("### 步骤: 输入自然语言任务 → Harness观察SAM3/FlowPose结果 → 选择一个标定动作 → 重新观察并判断是否完成")
+        perception_image_timer = gr.Timer(
             value=float(os.getenv("TASK_LOOP_UI_REFRESH_SEC", "0.5")),
             active=True,
         )
@@ -4228,15 +4231,25 @@ def create_gradio_interface():
 
         # ==================== Action Execution Section ====================
         gr.Markdown("---")
-        gr.Markdown("## 🤖 TaskLoop动作端")
-        gr.Markdown("💡 **流程**: SAM3+FlowPose 当前目标列表 → task.yaml 顺序动作 → /fusion_pose → 下一轮感知")
+        gr.Markdown("## 🤖 Marvin 动作端")
+        gr.Markdown("💡 Harness 只决定高层目标与动作；机器人仍使用 tool.yaml 中的标定轨迹，SigLIP2 继续验证已配置的抓取动作。")
+        harness_task_input = gr.Textbox(
+            label="自然语言任务",
+            placeholder="例如：拿起桌面上的黄色螺丝刀；确认抓稳后结束。",
+            lines=2,
+        )
+        harness_model_input = gr.Textbox(
+            label="Responses API 模型名称",
+            value=os.getenv("HARNESS_MODEL", ""),
+            placeholder="填写当前 API 服务支持的模型名",
+        )
 
         with gr.Row():
             with gr.Column(scale=1):
                 gr.Markdown("### 运行状态")
                 current_task_display = gr.Textbox(
-                    label="TaskLoop状态",
-                    value="TaskLoop动作端未启动",
+                    label="动作端状态",
+                    value="Marvin 动作端未启动",
                     interactive=False,
                     lines=8,
                 )
@@ -4250,7 +4263,7 @@ def create_gradio_interface():
             restart_planner_btn = gr.Button("🔁 重启Planner", variant="secondary", size="sm")
 
         with gr.Row():
-            start_marvin_btn = gr.Button("▶️ 启动TaskLoop动作端", variant="primary", size="lg")
+            start_marvin_btn = gr.Button("▶️ 启动 Task Harness", variant="primary", size="lg")
             home_btn = gr.Button("🏠 Home", variant="secondary", size="lg")
             stop_btn = gr.Button("🛑 停止Marvin", variant="stop", size="lg")
 
@@ -4260,8 +4273,8 @@ def create_gradio_interface():
             inputs=[suppress_contained_input],
             outputs=[perception_output],
         )
-        task_loop_image_timer.tick(
-            fn=latest_task_loop_image,
+        perception_image_timer.tick(
+            fn=latest_perception_image,
             inputs=[],
             outputs=[perception_output],
         )
@@ -4271,8 +4284,8 @@ def create_gradio_interface():
         restart_control_btn.click(fn=restart_marvin_control, outputs=[action_log, current_task_display])
         restart_planner_btn.click(fn=restart_marvin_planner, outputs=[action_log, current_task_display])
         start_marvin_btn.click(
-            fn=start_task_loop_actions_default,
-            inputs=[],
+            fn=start_task_harness,
+            inputs=[harness_task_input, harness_model_input],
             outputs=[action_log, current_task_display],
         )
         home_btn.click(fn=marvin_home_both, outputs=[action_log, current_task_display])

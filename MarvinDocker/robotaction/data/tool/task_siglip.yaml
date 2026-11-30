@@ -5,8 +5,6 @@ tasks:
     speed: 0.8 
     min_action_duration: 2.0
     correction_mode: "reverse"
-    correction_mode_overrides:
-      toy: "forward"
     verify:
       source: "siglip"
       expected: "Grasping"

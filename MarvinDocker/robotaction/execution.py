@@ -95,7 +95,7 @@ class FusionExecutionMixin:
     def publish_home_separately(self, arm):
         self._home(arm)
 
-    def _execute_step_once(self, step: Step, inst: str) -> Optional[List]:
+    def _execute_step_once(self, step: Step, inst: str, transform=None) -> Optional[List]:
         if self._is_absolute_home_step(step):
             arm = self.arm_resolver.resolve(step.arm, None)
             self.last_arm = arm
@@ -112,7 +112,7 @@ class FusionExecutionMixin:
             )
             return kps
 
-        ts = self._lookup_transform_base_to_instance(inst)
+        ts = transform if transform is not None else self._lookup_transform_base_to_instance(inst)
         if ts is None:
             return None
 
@@ -146,8 +146,11 @@ class FusionExecutionMixin:
             kps = self.fixed_ep_mgr.apply(inst, kps, step.approach_count, pos_current)
         return kps
 
-    def _run_step(self, step: Step, inst: str) -> str:
-        kps = self._execute_step_once(step, inst)
+    def _run_step(self, step: Step, inst: str, transform=None) -> str:
+        if transform is None:
+            kps = self._execute_step_once(step, inst)
+        else:
+            kps = self._execute_step_once(step, inst, transform=transform)
         if kps is None:
             return TaskStatus.FAIL
 

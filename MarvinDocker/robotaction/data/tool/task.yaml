@@ -1,5 +1,5 @@
 tasks:
-  - target: "[saw, knife, yellow_screwdriver, grey_screwdriver, tissue, graver, control, black_screwdriver, red_screwdriver, pen, toy]"
+  - target: "[saw, knife, yellow_screwdriver, grey_screwdriver, tissue, graver, control, black_screwdriver, red_screwdriver, pen, toy, pipette]"
     action_name: "pick"
     arm: "correct"
     speed: 1.0  

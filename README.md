@@ -1,25 +1,16 @@
-# sam_genpose
+# KMD Harness
 
-A 3D object pose estimation and visualization system combining SAM2 (Segment Anything Model) and GenPose for real-time object detection and 6D pose inference.
+The Gradio Task Harness accepts a natural-language task. It gives the planner
+fresh SAM3/FlowPose detections, 6D poses, the annotated scene image, and the
+current SigLIP2 state. The planner selects one action at a time from the
+calibrated object templates in `MarvinDocker/robotaction/data/tool/tool.yaml`;
+it must request a new observation before another action. It cannot send joint
+positions or raw trajectories. The existing SigLIP grasp check remains active
+for actions that already have a verification configured in the task YAML.
 
-## Features
-
-- **Interactive ROI Selection**: Point-based object selection with in-window semantic label input
-- **SAM2 Segmentation**: Automatic instance segmentation using Segment Anything Model 2
-- **6D Pose Estimation**: Category-agnostic object pose and size inference via GenPose
-- **RealSense Integration**: Real-time RGB-D data capture from Intel RealSense cameras
-- **3D Visualization**: Real-time rendering of 3D bounding boxes with coordinate axes
-
-## Main Scripts
-
-### `sam_genpose_single_frame.py`
-Single-frame pose estimation with interactive workflow:
-1. Capture one frame from RealSense camera
-2. Select ROIs by clicking points on objects
-3. Input semantic labels directly in OpenCV window
-4. Run SAM2 segmentation and visualize results
-5. Perform GenPose inference and display 3D bounding boxes with labels
-
-**Usage:**
-```bash
-python sam_genpose_single_frame.py
+Set `HARNESS_MODEL` (or enter the model in the UI) and `OPENAI_API_KEY` before
+starting. `HARNESS_API_BASE_URL` can point to an OpenAI Responses-compatible
+endpoint; the default is `https://api.openai.com/v1`. This first version uses
+an API key and does not reuse Codex CLI sign-in. `harness.max_turns`,
+`harness.timeout_s`, and `harness.max_run_s` in the project config bound model
+turns, individual API requests, and total run time.

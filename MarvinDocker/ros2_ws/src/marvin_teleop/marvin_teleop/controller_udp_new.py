@@ -98,7 +98,7 @@ class UDPPoseReceiver(Node):
         self.udp_portC = 9004      # 和 Unity 保持一致
         self.udp_portFBK = 9105    # 和 Unity 保持一致
         self.hb_port = 9106        # 和 Unity 保持一致
-        self.vr_ip = '192.168.11.124'
+        self.vr_ip = '192.168.14.124'
 
         self.socka = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socka.bind((self.udp_ip, self.udp_portA))

@@ -174,6 +174,129 @@ class JointStateMonitor(core.Node):
         }
 
 
+class FixedTaskActionNode(core.TaskLoopActionNode):
+    def select_target_instance(self):
+        if not self.task_steps:
+            return None
+        first_step = self.task_steps[0]
+        if core._ros2_node is not None:
+            getter = getattr(core._ros2_node, "current_object_child_frames", None)
+            if callable(getter):
+                latest_frames = set(getter())
+                if not latest_frames:
+                    self.get_logger().info(
+                        "[TaskLoop] latest perception contains no object TF; "
+                        "skip historical TF buffer fallback"
+                    )
+                    return None
+                frames = {frame: None for frame in latest_frames}
+                return self._select_instance(first_step, frames)
+
+        # Compatibility fallback for deployments without the local perception
+        # cache. In the integrated task-loop app, the cache above is authoritative
+        # and prevents stale transforms from an earlier frame being selected.
+        frames = self._wait_target_instances_ready(
+            first_step.target_names(),
+            timeout=2.0,
+            settle_time=0.1,
+            poll_interval=0.1,
+        )
+        return self._select_instance(first_step, frames)
+
+    def _refresh_retry_instance(self, step, current_inst):
+        if self._is_absolute_home_step(step):
+            return step.primary_target()
+        target = current_inst or step.target_names()
+        empty_confirmations = max(
+            1,
+            int(os.getenv("TASK_LOOP_EMPTY_CONFIRMATIONS", "3")),
+        )
+        empty_retry_interval = max(
+            0.0,
+            float(os.getenv("TASK_LOOP_EMPTY_RETRY_INTERVAL_SEC", "0.5")),
+        )
+        for attempt in range(1, empty_confirmations + 1):
+            if core._task_loop_stop_event.is_set():
+                return None
+            ok = core._trigger_fresh_tf_perception(
+                reason="task_siglip_retry",
+                target=target,
+                force=True,
+            )
+            if ok:
+                refreshed_inst = self.select_target_instance()
+                if refreshed_inst:
+                    self.get_logger().info(
+                        f"[TaskSiglip] retry perception selected='{refreshed_inst}' "
+                        f"(previous='{current_inst}', attempt={attempt}/{empty_confirmations})"
+                    )
+                    return refreshed_inst
+                self.get_logger().warning(
+                    f"[TaskSiglip] retry perception found no target: "
+                    f"{attempt}/{empty_confirmations}; skip stale TF reuse"
+                )
+            else:
+                self.get_logger().warning(
+                    f"[TaskSiglip] retry perception failed: "
+                    f"{attempt}/{empty_confirmations}, target='{target}'"
+                )
+            if attempt < empty_confirmations and empty_retry_interval > 0:
+                time.sleep(empty_retry_interval)
+
+        self.get_logger().warning(
+            f"[TaskSiglip] retry perception confirmed no target after "
+            f"{empty_confirmations} attempts; stop retry"
+        )
+        return None
+
+    def run_task_for_instance(self, inst):
+        self.active_steps = list(self.task_steps)
+        self.active_step_idx = 0
+        self.siglip_verification_failed = False
+        for idx, step in enumerate(self.active_steps):
+            if core._task_loop_stop_event.is_set():
+                return core.TaskStatus.STOP
+            self.active_step_idx = idx
+            retry_count = 0
+            while rclpy.ok() and not core._task_loop_stop_event.is_set():
+                self._publish_current_action(step, phase="run")
+                self.task_progress_watcher.reset()
+                run_inst = inst
+                if self._is_absolute_home_step(step):
+                    run_inst = step.primary_target()
+                retry_suffix = f", retry={retry_count}" if retry_count else ""
+                self.get_logger().info(
+                    f"[TaskLoop] step={idx + 1}/{len(self.active_steps)} "
+                    f"target='{step.display_target()}' selected='{run_inst}' "
+                    f"action='{step.action_name}'{retry_suffix}"
+                )
+                status = self._run_step(step, run_inst)
+                if status != core.TaskStatus.SUCCESS:
+                    return status
+                status = self._wait_step_finished(step)
+                if status != core.TaskStatus.SUCCESS:
+                    return status
+                status = self._verify_step_with_siglip(step)
+                if status == core.TaskStatus.SUCCESS:
+                    break
+                if getattr(step, "verification", None):
+                    retry_count += 1
+                    self.get_logger().warning(
+                        f"[TaskSiglip] verification failed; retry current step "
+                        f"action='{step.action_name}', selected='{run_inst}', retry={retry_count}"
+                    )
+                    refreshed_inst = self._refresh_retry_instance(step, run_inst)
+                    if not refreshed_inst:
+                        return core.TaskStatus.FAIL
+                    inst = refreshed_inst
+                    time.sleep(float(os.getenv("TASK_SIGLIP_RETRY_SETTLE_SEC", "0.2")))
+                    continue
+                return status
+            if core._task_loop_stop_event.is_set():
+                return core.TaskStatus.STOP
+        return core.TaskStatus.SUCCESS
+
+
 class RobotTaskApiService:
     def __init__(self):
         auto_cfg = core._load_auto_app_config()
@@ -656,6 +779,7 @@ class RobotTaskApiService:
                 core._task_loop_stop_event.clear()
                 self.worker_stop.clear()
                 node, message = core.start_task_loop_node(
+                    node_class=FixedTaskActionNode,
                     object_yaml_path=self.object_yaml,
                     task_yaml_path=self.task_yaml,
                     progress_topic=self.progress_topic,
